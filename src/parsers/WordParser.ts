@@ -60,7 +60,7 @@
  */
 
 import { XMLSerializer } from '@xmldom/xmldom';
-import { ImageMetadata, ListMetadata, OfficeAttachment, OfficeContentNode, OfficeParserAST, OfficeParserConfig, TextFormatting, TextMetadata } from '../types';
+import { Block, ChartBlock, ChartMetadata, CommentBlock, CommentMetadata, CommentReply, DeletionBlock, FooterBlock, HeaderBlock, ImageBlock, ImageMetadata, InsertionBlock, ListMetadata, OfficeAttachment, OfficeContentNode, OfficeParserAST, OfficeParserConfig, TableBlock, TextBlock, TextFormatting, TextMetadata, TrackedChangeMetadata } from '../types';
 import { logWarning } from '../utils/errorUtils';
 import { createAttachment } from '../utils/imageUtils';
 import { performOcr } from '../utils/ocrUtils';
@@ -92,30 +92,37 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
     const corePropsFileRegex = /docProps\/core[\d+]?.xml/;
     const relsFileRegex = /word\/_rels\/document[\d+]?.xml\.rels/;
     const stylesFileRegex = /word\/styles[\d+]?.xml/;
+    const commentsFileRegex = /word\/comments[\d+]?.xml/;
+    const commentsExtendedFileRegex = /word\/commentsExtended[\d+]?.xml/;
+    const headerFileRegex = /word\/header[\d+]?.xml/;
+    const footerFileRegex = /word\/footer[\d+]?.xml/;
 
     const xmlSerializer = new XMLSerializer();
+
+    // Pre-compiled regexes for run-property boolean tags (used in hot path)
+    const REGEX_W_B = /<w:b(?:\s+w:val="([^"]+)")?\s*\/?>/;
+    const REGEX_W_I = /<w:i(?:\s+w:val="([^"]+)")?\s*\/?>/;
+    const REGEX_W_STRIKE = /<w:strike(?:\s+w:val="([^"]+)")?\s*\/?>/;
+    const REGEX_W_DSTRIKE = /<w:dstrike(?:\s+w:val="([^"]+)")?\s*\/?>/;
+    const getBoolValFromRegex = (xmlSnippet: string, regex: RegExp): boolean | null => {
+        const match = xmlSnippet.match(regex);
+        if (match) {
+            const val = match[1];
+            if (val === undefined) return true;
+            return val === '1' || val === 'true' || val === 'on';
+        }
+        return null;
+    };
 
     // Helper to extract formatting from run properties XML string
     const extractFormattingFromXml = (rPr: Element): TextFormatting => {
         const formatting: TextFormatting = {};
         const rPrString = xmlSerializer.serializeToString(rPr);
 
-        // Helper to check boolean properties
-        const getBoolVal = (xmlSnippet: string, tagName: string): boolean | null => {
-            const regex = new RegExp(`<${tagName}(?:\\s+w:val="([^"]+)")?\\s*\\/?>`);
-            const match = xmlSnippet.match(regex);
-            if (match) {
-                const val = match[1];
-                if (val === undefined) return true;
-                return val === '1' || val === 'true' || val === 'on';
-            }
-            return null;
-        };
-
-        const bold = getBoolVal(rPrString, 'w:b');
+        const bold = getBoolValFromRegex(rPrString, REGEX_W_B);
         if (bold !== null) formatting.bold = bold;
 
-        const italic = getBoolVal(rPrString, 'w:i');
+        const italic = getBoolValFromRegex(rPrString, REGEX_W_I);
         if (italic !== null) formatting.italic = italic;
 
         const underlineMatch = rPrString.match(/<w:u(?: w:val="([^"]+)")?\/?>/);
@@ -128,8 +135,8 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
             }
         }
 
-        const strike = getBoolVal(rPrString, 'w:strike');
-        const dstrike = getBoolVal(rPrString, 'w:dstrike');
+        const strike = getBoolValFromRegex(rPrString, REGEX_W_STRIKE);
+        const dstrike = getBoolValFromRegex(rPrString, REGEX_W_DSTRIKE);
         if (strike !== null) formatting.strikethrough = strike;
         else if (dstrike !== null) formatting.strikethrough = dstrike;
 
@@ -184,21 +191,48 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
         !!x.match(corePropsFileRegex) ||
         !!x.match(relsFileRegex) ||
         !!x.match(stylesFileRegex) ||
+        !!x.match(commentsFileRegex) ||
+        !!x.match(commentsExtendedFileRegex) ||
+        !!x.match(headerFileRegex) ||
+        !!x.match(footerFileRegex) ||
         (!!config.extractAttachments && !!x.match(mediaFileRegex))
     );
 
+    type FileEntry = (typeof files)[0];
+    let corePropsFile: FileEntry | undefined;
+    let relsFile: FileEntry | undefined;
+    let numberingFile: FileEntry | undefined;
+    let stylesFile: FileEntry | undefined;
+    let footnotesFile: FileEntry | undefined;
+    let endnotesFile: FileEntry | undefined;
+    let commentsFile: FileEntry | undefined;
+    let commentsExtendedFile: FileEntry | undefined;
+    const headerFiles: FileEntry[] = [];
+    const footerFiles: FileEntry[] = [];
+    for (const f of files) {
+        if (f.path.match(corePropsFileRegex)) corePropsFile = f;
+        else if (f.path.match(relsFileRegex)) relsFile = f;
+        else if (f.path.match(numberingFileRegex)) numberingFile = f;
+        else if (f.path.match(stylesFileRegex)) stylesFile = f;
+        else if (f.path.match(footnotesFileRegex)) footnotesFile = f;
+        else if (f.path.match(endnotesFileRegex)) endnotesFile = f;
+        else if (f.path.match(commentsExtendedFileRegex)) commentsExtendedFile = f;
+        else if (f.path.match(commentsFileRegex)) commentsFile = f;
+        else if (f.path.match(headerFileRegex)) headerFiles.push(f);
+        else if (f.path.match(footerFileRegex)) footerFiles.push(f);
+    }
+
     // Extract metadata
-    const corePropsFile = files.find(f => f.path.match(corePropsFileRegex));
     const metadata = corePropsFile ? parseOfficeMetadata(corePropsFile.content.toString()) : {};
 
     const footnoteMap = new Map<string, OfficeContentNode[]>();
     const endnoteMap = new Map<string, OfficeContentNode[]>();
     const collectedNotes: OfficeContentNode[] = [];
     const attachments: OfficeAttachment[] = [];
+    const attachmentByNameAndType = new Map<string, OfficeAttachment>();
     const mediaFiles = files.filter(f => f.path.match(mediaFileRegex));
 
     // Extract relationships
-    const relsFile = files.find(f => f.path.match(relsFileRegex));
     const relsMap: { [key: string]: string } = {};
     if (relsFile) {
         const relsXml = parseXmlString(relsFile.content.toString());
@@ -212,7 +246,6 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
         }
     }
 
-    const numberingFile = files.find(f => f.path.match(numberingFileRegex));
     const numberingMap: { [key: string]: { [key: string]: { numFmt: string, lvlText: string } } } = {};
 
     if (numberingFile) {
@@ -251,9 +284,10 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
         }
     }
 
-    // Parse Styles
-    const stylesFile = files.find(f => f.path.match(stylesFileRegex));
+    // Parse Styles once and derive styleMap, docDefaults, defaultParaStyleId
     const styleMap: { [key: string]: { formatting: TextFormatting, alignment?: 'left' | 'center' | 'right' | 'justify', backgroundColor?: string } } = {};
+    let docDefaults: Partial<TextFormatting> = {};
+    let defaultParaStyleId: string | undefined = undefined;
 
     if (stylesFile) {
         const stylesXml = parseXmlString(stylesFile.content.toString());
@@ -285,15 +319,16 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
                 }
 
                 styleMap[styleId] = { formatting, alignment, backgroundColor };
+
+                // Detect default paragraph style (w:type="paragraph" and w:default="1")
+                const styleType = styles[i].getAttribute("w:type");
+                const isDefault = styles[i].getAttribute("w:default");
+                if (styleType === "paragraph" && isDefault === "1" && !defaultParaStyleId) {
+                    defaultParaStyleId = styleId;
+                }
             }
         }
-    }
 
-    // Extract document defaults
-    let docDefaults: Partial<TextFormatting> = {};
-
-    if (stylesFile) {
-        const stylesXml = parseXmlString(stylesFile.content.toString());
         const docDefaultsNode = getElementsByTagName(stylesXml, "w:docDefaults")[0];
         if (docDefaultsNode) {
             const rPrDefaultNode = getElementsByTagName(docDefaultsNode, "w:rPrDefault")[0];
@@ -304,27 +339,7 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
                 }
             }
         }
-    }
 
-    // Detect the default paragraph style (for international compatibility)
-    let defaultParaStyleId: string | undefined = undefined;
-    if (stylesFile) {
-        const stylesXml = parseXmlString(stylesFile.content.toString());
-        const styles = getElementsByTagName(stylesXml, "w:style");
-
-        // Look for a style with w:type="paragraph" and w:default="1"
-        for (let i = 0; i < styles.length; i++) {
-            const styleType = styles[i].getAttribute("w:type");
-            const isDefault = styles[i].getAttribute("w:default");
-            const styleId = styles[i].getAttribute("w:styleId");
-
-            if (styleType === "paragraph" && isDefault === "1" && styleId) {
-                defaultParaStyleId = styleId;
-                break;
-            }
-        }
-
-        // Fallback: if no default found, try "Normal"
         if (!defaultParaStyleId && styleMap["Normal"]) {
             defaultParaStyleId = "Normal";
         }
@@ -332,13 +347,116 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
 
 
 
+    // Parse comments from word/comments.xml
+    interface StructuredComment {
+        id: string;
+        author?: string;
+        date?: string;
+        text: string;
+        replies: CommentReply[];
+    }
+    const structuredCommentMap = new Map<string, StructuredComment>();
+
+    // Build paraId -> parentParaId map from commentsExtended.xml as a fallback
+    // for documents where w14:paraIdParent is absent on comment paragraphs
+    const extendedParentMap = new Map<string, string>();
+    if (commentsExtendedFile && !config.ignoreComments) {
+        const extDoc = parseXmlString(commentsExtendedFile.content.toString());
+        // getElementsByTagName matches on the serialised prefix literal, not namespace URI.
+        // Documents that bind the same namespace to a different prefix would be missed here.
+        const commentExNodes = getElementsByTagName(extDoc, "w15:commentEx");
+        for (const node of commentExNodes) {
+            const paraId = node.getAttribute("w15:paraId");
+            const parentParaId = node.getAttribute("w15:paraIdParent");
+            if (paraId && parentParaId) {
+                extendedParentMap.set(paraId, parentParaId);
+            }
+        }
+    }
+
+    if (commentsFile && !config.ignoreComments) {
+        const commentsDoc = parseXmlString(commentsFile.content.toString());
+        const commentNodes = getElementsByTagName(commentsDoc, "w:comment");
+
+        interface RawComment {
+            id: string;
+            author?: string;
+            date?: string;
+            text: string;
+            firstParaId?: string;
+            parentParaId?: string;
+        }
+        const rawComments: RawComment[] = [];
+        const paraIdToCommentId = new Map<string, string>();
+
+        for (const commentNode of commentNodes) {
+            const id = commentNode.getAttribute("w:id");
+            if (!id) continue;
+
+            const author = commentNode.getAttribute("w:author") ?? undefined;
+            const date = commentNode.getAttribute("w:date") ?? undefined;
+
+            const pNodes = getElementsByTagName(commentNode, "w:p");
+            const firstPara = pNodes[0];
+
+            // w14:paraId and w14:paraIdParent use the w14 namespace
+            const firstParaId = firstPara?.getAttribute("w14:paraId") ?? undefined;
+            const parentParaId = firstPara?.getAttribute("w14:paraIdParent")
+                || (firstParaId ? extendedParentMap.get(firstParaId) : undefined);
+
+            const text = pNodes
+                .map(p => getElementsByTagName(p, "w:t").map(t => t.textContent ?? '').join(''))
+                .filter(t => t)
+                .join('\n');
+
+            rawComments.push({ id, author, date, text, firstParaId, parentParaId });
+            if (firstParaId) paraIdToCommentId.set(firstParaId, id);
+        }
+
+        // Build top-level comments first
+        for (const raw of rawComments) {
+            if (!raw.parentParaId) {
+                structuredCommentMap.set(raw.id, {
+                    id: raw.id, author: raw.author, date: raw.date, text: raw.text, replies: []
+                });
+            }
+        }
+
+        // Attach replies to their parent comment
+        for (const raw of rawComments) {
+            if (raw.parentParaId) {
+                const parentId = paraIdToCommentId.get(raw.parentParaId);
+                if (parentId) {
+                    const parent = structuredCommentMap.get(parentId);
+                    if (parent) {
+                        parent.replies.push({ text: raw.text, author: raw.author, date: raw.date });
+                    }
+                } else {
+                    // Parent not found — treat as top-level
+                    structuredCommentMap.set(raw.id, {
+                        id: raw.id, author: raw.author, date: raw.date, text: raw.text, replies: []
+                    });
+                }
+            }
+        }
+    }
+
+    // Tracks which comment IDs were referenced in the current paragraph (populated during parseParagraph)
+    let pendingCommentRefs: string[] = [];
+    // Tracked-change nodes collected during paragraph parsing, emitted as top-level content after the paragraph
+    let pendingTrackedChanges: OfficeContentNode[] = [];
+    // Anchor text accumulated between commentRangeStart and commentRangeEnd
+    const commentAnchorAccum = new Map<string, string>();
+    // Open comment ranges that span paragraph boundaries (keyed by comment ID)
+    const activeCommentRanges = new Set<string>();
+
     const content: OfficeContentNode[] = [];
     const rawContents: string[] = [];
     const numberingState: { [key: string]: { [key: string]: number } } = {};
     const listCounters: { [key: string]: { [key: string]: number } } = {}; // Track item index per listId/level
 
     // Helper to parse a paragraph node
-    const parseParagraph = (pNode: Element): OfficeContentNode => {
+    const parseParagraph = (pNode: Element, isNoteContext = false, skipReset = false): OfficeContentNode => {
         const pXml = xmlSerializer.serializeToString(pNode);
 
         // Check if it's a list item
@@ -399,9 +517,59 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
         let text = '';
         const children: OfficeContentNode[] = [];
 
+        // Reset pending state for a fresh top-level paragraph. Skip the reset when recursing
+        // into text-box content (skipReset=true) so refs collected before the text-box run are
+        // preserved, and skip for note contexts (isNoteContext=true) which have their own domain.
+        if (!isNoteContext && !skipReset) {
+            pendingCommentRefs = [];
+            pendingTrackedChanges = [];
+        }
+
         // Traverse children of paragraph (runs, hyperlinks, etc.)
         const processChildNode = (node: Node) => {
-            if (node.nodeName === 'w:r') {
+            if (node.nodeName === 'w:commentRangeStart' && !config.ignoreComments) {
+                const id = (node as Element).getAttribute('w:id');
+                if (id) {
+                    activeCommentRanges.add(id);
+                    if (!commentAnchorAccum.has(id)) commentAnchorAccum.set(id, '');
+                }
+            } else if (node.nodeName === 'w:commentRangeEnd' && !config.ignoreComments) {
+                const id = (node as Element).getAttribute('w:id');
+                if (id) activeCommentRanges.delete(id);
+            } else if (node.nodeName === 'w:ins' && !config.ignoreTrackedChanges) {
+                const insNode = node as Element;
+                const author = insNode.getAttribute('w:author') ?? undefined;
+                const date = insNode.getAttribute('w:date') ?? undefined;
+                const runs = getElementsByTagName(insNode, 'w:t');
+                const insertedText = runs.map(r => r.textContent ?? '').join('');
+                if (insertedText) {
+                    for (const id of activeCommentRanges) {
+                        commentAnchorAccum.set(id, (commentAnchorAccum.get(id) ?? '') + insertedText);
+                    }
+                    // Emit as a top-level node after the paragraph (side-channel, not a child)
+                    if (!isNoteContext) {
+                        pendingTrackedChanges.push({
+                            type: 'insertion',
+                            text: insertedText,
+                            metadata: { author, date } as TrackedChangeMetadata
+                        });
+                    }
+                }
+            } else if (node.nodeName === 'w:del' && !config.ignoreTrackedChanges) {
+                const delNode = node as Element;
+                const author = delNode.getAttribute('w:author') ?? undefined;
+                const date = delNode.getAttribute('w:date') ?? undefined;
+                // Deleted text uses w:delText, not w:t
+                const runs = getElementsByTagName(delNode, 'w:delText');
+                const deletedText = runs.map(r => r.textContent ?? '').join('');
+                if (deletedText && !isNoteContext) {
+                    pendingTrackedChanges.push({
+                        type: 'deletion',
+                        text: deletedText,
+                        metadata: { author, date } as TrackedChangeMetadata
+                    });
+                }
+            } else if (node.nodeName === 'w:r') {
                 const runNode = node as Element;
                 const rPr = getElementsByTagName(runNode, "w:rPr")[0];
 
@@ -444,6 +612,10 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
                 for (const tNode of tNodes) {
                     const tContent = tNode.textContent || '';
                     text += tContent;
+                    // Accumulate anchor text for any open comment ranges
+                    for (const id of activeCommentRanges) {
+                        commentAnchorAccum.set(id, (commentAnchorAccum.get(id) ?? '') + tContent);
+                    }
                     const textNode: OfficeContentNode = {
                         type: 'text',
                         text: tContent,
@@ -459,6 +631,17 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
                         textNode.metadata = { style: nodeStyle };
                     }
                     children.push(textNode);
+                }
+
+                // Comment references
+                if (!config.ignoreComments && !isNoteContext) {
+                    const commentRef = getElementsByTagName(runNode, "w:commentReference")[0];
+                    if (commentRef) {
+                        const id = commentRef.getAttribute("w:id");
+                        if (id && structuredCommentMap.has(id)) {
+                            pendingCommentRefs.push(id);
+                        }
+                    }
                 }
 
                 // Images/Drawings
@@ -513,6 +696,18 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
                             }
                             children.push(imageNode);
                         }
+                    }
+                }
+
+                // Text boxes (modern: wps:txbx, legacy: v:textbox)
+                // Text boxes: skipReset=true so refs/changes from before this run survive;
+                // isNoteContext=false so comment refs and tracked changes are collected normally.
+                const txbxContents = getElementsByTagName(runNode, "w:txbxContent");
+                for (const txbx of txbxContents) {
+                    const pNodes = getElementsByTagName(txbx, "w:p");
+                    for (const p of pNodes) {
+                        const parsed = parseParagraph(p as Element, false, true);
+                        if (parsed.text?.trim()) children.push(parsed);
                     }
                 }
 
@@ -660,9 +855,38 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
         }
     };
 
+    // Drain pending comment refs and tracked-change nodes into a flat list and reset both arrays.
+    // Called after every parseParagraph and parseTable invocation that may have populated them.
+    const flushPendings = (): OfficeContentNode[] => {
+        const flushed: OfficeContentNode[] = [];
+        if (!config.ignoreTrackedChanges && pendingTrackedChanges.length > 0) {
+            flushed.push(...pendingTrackedChanges);
+            pendingTrackedChanges = [];
+        }
+        if (!config.ignoreComments && pendingCommentRefs.length > 0) {
+            for (const commentId of pendingCommentRefs) {
+                const comment = structuredCommentMap.get(commentId);
+                if (comment) {
+                    const anchorText = commentAnchorAccum.get(commentId);
+                    commentAnchorAccum.delete(commentId);
+                    const commentMeta: CommentMetadata = {
+                        author: comment.author,
+                        date: comment.date,
+                        anchorText: anchorText ?? undefined,
+                        replies: comment.replies.length > 0 ? comment.replies : undefined
+                    };
+                    flushed.push({ type: 'comment', text: comment.text, metadata: commentMeta });
+                }
+            }
+            pendingCommentRefs = [];
+        }
+        return flushed;
+    };
+
     // Helper to parse a table node
-    const parseTable = (tblNode: Element): OfficeContentNode => {
+    const parseTable = (tblNode: Element): { node: OfficeContentNode; sidePending: OfficeContentNode[] } => {
         const rows: OfficeContentNode[] = [];
+        const sidePending: OfficeContentNode[] = [];
         // Only get direct child rows, not nested table rows
         const trNodes = getDirectChildren(tblNode, "w:tr");
 
@@ -677,7 +901,6 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
                 const cellChildren: OfficeContentNode[] = [];
                 let cellText = '';
 
-
                 // Cells contain paragraphs (and other block-level elements)
                 const cellContentNodes = Array.from(tcNode.childNodes);
                 for (const child of cellContentNodes) {
@@ -685,13 +908,27 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
                         const pNode = parseParagraph(child as Element);
                         cellChildren.push(pNode);
                         cellText += pNode.text;
+                        // Flush any comments/tracked-changes from this cell paragraph
+                        sidePending.push(...flushPendings());
                     } else if (child.nodeName === 'w:tbl') {
-                        // Nested table
-                        const nestedTable = parseTable(child as Element);
-                        cellChildren.push(nestedTable);
+                        // Nested table — cascade its side-pending nodes up to ours
+                        const nested = parseTable(child as Element);
+                        cellChildren.push(nested.node);
+                        sidePending.push(...nested.sidePending);
                         // Don't add nested table text to cell text - it will be handled recursively
                     }
                 }
+
+                const getCellText = (node: OfficeContentNode): string => {
+                    let text = node.text || '';
+                    if (node.children && node.children.length > 0) {
+                        const childTexts = node.children.map(getCellText).filter(t => t !== '');
+                        if (childTexts.length > 0) {
+                            text += (text ? ' ' : '') + childTexts.join(' ');
+                        }
+                    }
+                    return text;
+                };
 
                 const cellNode: OfficeContentNode = {
                     type: 'cell',
@@ -699,6 +936,7 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
                     children: cellChildren,
                     metadata: { row: rIndex, col: cIndex }
                 };
+                cellNode.text = getCellText(cellNode);
                 cells.push(cellNode);
             }
 
@@ -710,14 +948,13 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
         }
 
         return {
-            type: 'table',
-            children: rows
+            node: { type: 'table', children: rows },
+            sidePending
         };
     };
 
     // Pre-process footnotes and endnotes to be inserted inline later
     if (!config.ignoreNotes) {
-        const footnotesFile = files.find(f => f.path.match(footnotesFileRegex));
         if (footnotesFile) {
             const footnotesDoc = parseXmlString(footnotesFile.content.toString());
             const footnoteNodes = getElementsByTagName(footnotesDoc, "w:footnote");
@@ -725,11 +962,10 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
                 const id = node.getAttribute("w:id");
                 if (!id || id === "-1" || id === "0") continue;
                 const pNodes = getElementsByTagName(node, "w:p");
-                footnoteMap.set(id, pNodes.map(p => parseParagraph(p)));
+                footnoteMap.set(id, pNodes.map(p => parseParagraph(p, true)));
             }
         }
 
-        const endnotesFile = files.find(f => f.path.match(endnotesFileRegex));
         if (endnotesFile) {
             const endnotesDoc = parseXmlString(endnotesFile.content.toString());
             const endnoteNodes = getElementsByTagName(endnotesDoc, "w:endnote");
@@ -737,8 +973,36 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
                 const id = node.getAttribute("w:id");
                 if (!id || id === "-1" || id === "0") continue;
                 const pNodes = getElementsByTagName(node, "w:p");
-                endnoteMap.set(id, pNodes.map(p => parseParagraph(p)));
+                endnoteMap.set(id, pNodes.map(p => parseParagraph(p, true)));
             }
+        }
+    }
+
+    // Extract headers and footers, deduplicated by plain text content, before body.
+    const extractPlainText = (el: Element): string =>
+        getElementsByTagName(el, "w:t").map(t => t.textContent || '').join('').trim();
+
+    const seenHeaderTexts = new Set<string>();
+    for (const hFile of headerFiles) {
+        const hDoc = parseXmlString(hFile.content.toString());
+        const hdrEl = getElementsByTagName(hDoc, "w:hdr")[0];
+        if (!hdrEl) continue;
+        const text = extractPlainText(hdrEl as Element);
+        if (text && !seenHeaderTexts.has(text)) {
+            seenHeaderTexts.add(text);
+            content.push({ type: 'header', text } as OfficeContentNode);
+        }
+    }
+
+    const seenFooterTexts = new Set<string>();
+    for (const fFile of footerFiles) {
+        const fDoc = parseXmlString(fFile.content.toString());
+        const ftrEl = getElementsByTagName(fDoc, "w:ftr")[0];
+        if (!ftrEl) continue;
+        const text = extractPlainText(ftrEl as Element);
+        if (text && !seenFooterTexts.has(text)) {
+            seenFooterTexts.add(text);
+            content.push({ type: 'footer', text } as OfficeContentNode);
         }
     }
 
@@ -749,6 +1013,9 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
         if (file.path.match(stylesFileRegex)) continue;
         if (file.path.match(footnotesFileRegex)) continue;
         if (file.path.match(endnotesFileRegex)) continue;
+        if (file.path.match(commentsFileRegex)) continue;
+        if (file.path.match(headerFileRegex)) continue;
+        if (file.path.match(footerFileRegex)) continue;
 
         const documentContent = file.content.toString();
         if (config.includeRawContent) {
@@ -762,8 +1029,10 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
             for (const child of bodyChildren) {
                 if (child.nodeName === 'w:p') {
                     content.push(parseParagraph(child as Element));
+                    content.push(...flushPendings());
                 } else if (child.nodeName === 'w:tbl') {
-                    content.push(parseTable(child as Element));
+                    const { node, sidePending } = parseTable(child as Element);
+                    content.push(node, ...sidePending);
                 }
             }
         }
@@ -787,13 +1056,17 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
             }
         }
 
+        for (const a of attachments) {
+            attachmentByNameAndType.set(`${a.type}:${a.name}`, a);
+        }
+
         // Assign OCR text to image nodes
         if (config.ocr) {
             const assignOcr = (nodes: OfficeContentNode[]) => {
                 for (const node of nodes) {
                     if (node.type === 'image' && 'attachmentName' in (node.metadata || {})) {
                         const meta = node.metadata as ImageMetadata;
-                        const attachment = attachments.find(a => a.name === meta.attachmentName);
+                        const attachment = attachmentByNameAndType.get(`image:${meta.attachmentName}`);
                         if (attachment && attachment.ocrText) {
                             node.text = attachment.ocrText;
                             attachment.altText = meta.altText;
@@ -812,24 +1085,176 @@ export const parseWord = async (buffer: Buffer, config: OfficeParserConfig): Pro
         content.push(...collectedNotes);
     }
 
+    /**
+     * Converts a table node to a TableBlock.
+     */
+    const convertTableToBlock = (tableNode: OfficeContentNode): TableBlock => {
+        const rows: Array<{ cols: Array<{ value: string }> }> = [];
+        
+        if (tableNode.children) {
+            for (const rowNode of tableNode.children) {
+                if (rowNode.type === 'row' && rowNode.children) {
+                    const cols: Array<{ value: string }> = [];
+                    
+                    for (const cellNode of rowNode.children) {
+                        if (cellNode.type === 'cell') {
+                            cols.push({ value: cellNode.text || '' });
+                        }
+                    }
+                    
+                    if (cols.length > 0) {
+                        rows.push({ cols });
+                    }
+                }
+            }
+        }
+        
+        return {
+            type: 'table',
+            rows
+        };
+    };
+
+    /**
+     * Converts a chart node to a ChartBlock.
+     */
+    const convertChartToBlock = (chartNode: OfficeContentNode, attachmentMap: Map<string, OfficeAttachment>): ChartBlock | null => {
+        if (chartNode.type !== 'chart') return null;
+        
+        const chartMetadata = chartNode.metadata as ChartMetadata | undefined;
+        
+        if (chartMetadata?.attachmentName) {
+            const attachment = attachmentMap.get(`chart:${chartMetadata.attachmentName}`);
+            if (attachment?.chartData) {
+                return {
+                    type: 'chart',
+                    chartData: attachment.chartData,
+                    chartType: attachment.chartData.chartType
+                };
+            }
+        }
+        
+        return null;
+    };
+
+    /**
+     * Extracts blocks and fullText from content nodes in a single traversal (document order).
+     */
+    const newline = config.newlineDelimiter ?? '\n';
+    const blocks: Block[] = [];
+
+    const traverseBlocksAndText = (node: OfficeContentNode): string => {
+        if (node.type === 'header') {
+            const headerBlock: HeaderBlock = { type: 'header', text: node.text ?? '' };
+            blocks.push(headerBlock);
+            return '';
+        }
+        if (node.type === 'footer') {
+            const footerBlock: FooterBlock = { type: 'footer', text: node.text ?? '' };
+            blocks.push(footerBlock);
+            return '';
+        }
+        if (node.type === 'comment') {
+            const meta = node.metadata as CommentMetadata | undefined;
+            const commentBlock: CommentBlock = {
+                type: 'comment',
+                text: node.text ?? '',
+                author: meta?.author,
+                date: meta?.date,
+                anchorText: meta?.anchorText,
+                replies: meta?.replies
+            };
+            blocks.push(commentBlock);
+            return '';
+        }
+        if (node.type === 'insertion') {
+            const meta = node.metadata as TrackedChangeMetadata | undefined;
+            const insertionBlock: InsertionBlock = {
+                type: 'insertion',
+                text: node.text ?? '',
+                author: meta?.author,
+                date: meta?.date
+            };
+            blocks.push(insertionBlock);
+            return node.text ?? '';
+        }
+        if (node.type === 'deletion') {
+            const meta = node.metadata as TrackedChangeMetadata | undefined;
+            const deletionBlock: DeletionBlock = {
+                type: 'deletion',
+                text: node.text ?? '',
+                author: meta?.author,
+                date: meta?.date
+            };
+            blocks.push(deletionBlock);
+            return '';
+        }
+        if (node.type === 'table') {
+            const tableBlock = convertTableToBlock(node);
+            blocks.push(tableBlock);
+            const tableText = tableBlock.rows.map(r => r.cols.map(c => c.value).join('\t')).join(newline);
+            return tableText;
+        }
+        if (node.type === 'chart') {
+            const chartBlock = convertChartToBlock(node, attachmentByNameAndType);
+            if (chartBlock) blocks.push(chartBlock);
+            return '';
+        }
+        if (node.type === 'image') {
+            const imageMetadata = node.metadata as ImageMetadata | undefined;
+            const attachmentName = imageMetadata?.attachmentName;
+            if (attachmentName) {
+                const attachment = attachmentByNameAndType.get(`image:${attachmentName}`);
+                if (attachment) {
+                    blocks.push({
+                        type: 'image',
+                        buffer: Buffer.from(attachment.data, 'base64'),
+                        mimeType: attachment.mimeType,
+                        filename: attachment.name
+                    });
+                }
+            }
+            return '';
+        }
+        if (node.text && node.text.trim() && (node.type === 'text' || node.type === 'paragraph' || node.type === 'heading')) {
+            blocks.push({ type: 'text', content: node.text.trim() });
+            return node.text.trim();
+        }
+        if (node.children) {
+            const parts = node.children.map(traverseBlocksAndText).filter(t => t !== '');
+            const delimiter = !node.children[0]?.children ? '' : newline;
+            return parts.join(delimiter);
+        }
+        return '';
+    };
+
+    const fullText = content.map(traverseBlocksAndText).filter(t => t !== '').join(newline);
+
+    /**
+     * Extracts images list from attachments.
+     */
+    const extractImagesList = (attachments: OfficeAttachment[]): Array<{ buffer: Buffer; mimeType: string; filename?: string }> => {
+        return attachments
+            .filter(att => att.type === 'image')
+            .map(att => ({
+                buffer: Buffer.from(att.data, 'base64'),
+                mimeType: att.mimeType,
+                filename: att.name
+            }));
+    };
+
+    const images = extractImagesList(attachments);
+
+
     return {
         type: 'docx',
         metadata: { ...metadata, formatting: docDefaults, styleMap: styleMap },
         content: content,
         attachments: attachments,
-        toText: () => content.map(c => {
-            // Recursive text extraction
-            const getText = (node: OfficeContentNode): string => {
-                let t = '';
-                if (node.children) {
-                    t += node.children.map(getText).filter(t => t != '').join(!node.children[0]?.children ? '' : config.newlineDelimiter ?? '\n');
-                }
-                else
-                    t += node.text || '';
-                return t;
-            };
-            return getText(c);
-        }).filter(t => t != '').join(config.newlineDelimiter ?? '\n')
+        fullText,
+        blocks,
+        images,
+        toText: () => fullText
     };
 };
 

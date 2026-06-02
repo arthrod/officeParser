@@ -52,23 +52,33 @@ export interface OfficeParserConfig {
     ocrLanguage?: string;
     /**
      * The URL/path to the PDF.js worker script.
-     * 
+     *
      * **Mandatory** when using PDF parsing in browser environments to avoid worker configuration errors.
      * If not provided, it defaults to `https://unpkg.com/pdfjs-dist@5.4.530/build/pdf.worker.min.mjs`.
      * You can override this with your own local path or a different CDN link.
      */
     pdfWorkerSrc?: string;
+    /**
+     * Flag to ignore comments from parsing in Word documents.
+     * Default is false. Comments are included in the parsed output by default.
+     */
+    ignoreComments?: boolean;
+    /**
+     * Flag to ignore tracked changes (insertions and deletions) from parsing in Word documents.
+     * Default is false. Tracked changes are included in the parsed output by default.
+     */
+    ignoreTrackedChanges?: boolean;
 }
 
 /**
  * Supported file types for parsing.
  */
-export type SupportedFileType = 'docx' | 'pptx' | 'xlsx' | 'odt' | 'odp' | 'ods' | 'pdf' | 'rtf';
+export type SupportedFileType = 'docx' | 'doc' | 'pptx' | 'xlsx' | 'odt' | 'odp' | 'ods' | 'pdf' | 'rtf';
 
 /**
  * Types of content nodes in the AST.
  */
-export type OfficeContentNodeType = 'paragraph' | 'heading' | 'table' | 'list' | 'text' | 'image' | 'chart' | 'drawing' | 'slide' | 'note' | 'sheet' | 'row' | 'cell' | 'page';
+export type OfficeContentNodeType = 'paragraph' | 'heading' | 'table' | 'list' | 'text' | 'image' | 'chart' | 'drawing' | 'slide' | 'note' | 'sheet' | 'row' | 'cell' | 'page' | 'comment' | 'insertion' | 'deletion' | 'header' | 'footer';
 
 /**
  * Supported MIME types for attachments.
@@ -379,9 +389,45 @@ export interface NoteMetadata {
 }
 
 /**
+ * A single reply within a comment thread.
+ */
+export interface CommentReply {
+    /** Text content of the reply. */
+    text: string;
+    /** Author of the reply. */
+    author?: string;
+    /** ISO 8601 date string when the reply was made. */
+    date?: string;
+}
+
+/**
+ * Metadata for comment nodes extracted from Word documents.
+ */
+export interface CommentMetadata {
+    /** Author who made the comment. */
+    author?: string;
+    /** ISO 8601 date string when the comment was made. */
+    date?: string;
+    /** The document text the comment is anchored to. */
+    anchorText?: string;
+    /** Threaded replies to this comment. */
+    replies?: CommentReply[];
+}
+
+/**
+ * Metadata for tracked-change nodes (insertions and deletions).
+ */
+export interface TrackedChangeMetadata {
+    /** Author who made the change. */
+    author?: string;
+    /** ISO 8601 date string when the change was made. */
+    date?: string;
+}
+
+/**
  * Union type for content metadata.
  */
-export type ContentMetadata = SlideMetadata | SheetMetadata | HeadingMetadata | ListMetadata | CellMetadata | ImageMetadata | ChartMetadata | PageMetadata | ParagraphMetadata | TextMetadata | NoteMetadata | undefined;
+export type ContentMetadata = SlideMetadata | SheetMetadata | HeadingMetadata | ListMetadata | CellMetadata | ImageMetadata | ChartMetadata | PageMetadata | ParagraphMetadata | TextMetadata | NoteMetadata | CommentMetadata | TrackedChangeMetadata | undefined;
 
 
 /**
@@ -475,6 +521,9 @@ export interface ChartData {
     /** Chart title (if any) */
     title?: string;
 
+    /** Chart type (e.g., 'bar', 'line', 'pie', 'column', 'area', 'scatter', etc.) */
+    chartType?: string;
+
     /** X-axis title (for continuous or categorical axes) */
     xAxisTitle?: string;
 
@@ -504,6 +553,138 @@ export interface ChartData {
     /** Every text node discovered in the chart XML (for keyword search/raw extraction) */
     rawTexts: string[];
 }
+
+/**
+ * Coordinate data for positioning blocks on slides/pages.
+ * Values are typically in EMU (English Metric Units) where 1 inch = 914400 EMU.
+ */
+export interface CoordinateData {
+    /** X coordinate (horizontal position) */
+    x: number;
+    /** Y coordinate (vertical position) */
+    y: number;
+    /** Width of the element */
+    width: number;
+    /** Height of the element */
+    height: number;
+    /** Rotation angle in degrees (optional) */
+    rotation?: number;
+    /** Z-index for layering (optional) */
+    zIndex?: number;
+}
+
+/**
+ * Text block extracted from document content.
+ */
+export interface TextBlock {
+    type: 'text';
+    content: string;
+    /** Positioning data (optional, typically available for PowerPoint) */
+    position?: CoordinateData;
+}
+
+/**
+ * Image block extracted from document content.
+ */
+export interface ImageBlock {
+    type: 'image';
+    buffer: Buffer;
+    mimeType: string;
+    filename?: string;
+    /** Positioning data (optional, typically available for PowerPoint) */
+    position?: CoordinateData;
+}
+
+/**
+ * Table block extracted from document content.
+ */
+export interface TableBlock {
+    type: 'table';
+    rows: Array<{ cols: Array<{ value: string }> }>;
+    /** Positioning data (optional, typically available for PowerPoint) */
+    position?: CoordinateData;
+}
+
+/**
+ * Chart block extracted from document content.
+ */
+export interface ChartBlock {
+    type: 'chart';
+    chartData: ChartData;
+    /** Chart type (e.g., 'bar', 'line', 'pie', 'column', 'area', 'scatter', etc.) */
+    chartType?: string;
+    /** Positioning data (optional, typically available for PowerPoint) */
+    position?: CoordinateData;
+}
+
+/**
+ * Comment block extracted from a Word document.
+ * Emitted inline at the paragraph where the comment is anchored.
+ */
+export interface CommentBlock {
+    type: 'comment';
+    /** Text content of the comment. */
+    text: string;
+    /** Author who made the comment. */
+    author?: string;
+    /** ISO 8601 date string when the comment was made. */
+    date?: string;
+    /** The document text the comment is anchored to. */
+    anchorText?: string;
+    /** Threaded replies to this comment. */
+    replies?: CommentReply[];
+}
+
+/**
+ * Tracked insertion block extracted from a Word document.
+ */
+export interface InsertionBlock {
+    type: 'insertion';
+    /** The inserted text. */
+    text: string;
+    /** Author who made the insertion. */
+    author?: string;
+    /** ISO 8601 date string when the insertion was made. */
+    date?: string;
+}
+
+/**
+ * Tracked deletion block extracted from a Word document.
+ */
+export interface DeletionBlock {
+    type: 'deletion';
+    /** The deleted text. */
+    text: string;
+    /** Author who made the deletion. */
+    author?: string;
+    /** ISO 8601 date string when the deletion was made. */
+    date?: string;
+}
+
+/**
+ * Header block extracted from a Word document's header files (word/header*.xml).
+ * Deduplicated by text content across all header files in the document.
+ */
+export interface HeaderBlock {
+    type: 'header';
+    /** Plain text content of the header. */
+    text: string;
+}
+
+/**
+ * Footer block extracted from a Word document's footer files (word/footer*.xml).
+ * Deduplicated by text content across all footer files in the document.
+ */
+export interface FooterBlock {
+    type: 'footer';
+    /** Plain text content of the footer. */
+    text: string;
+}
+
+/**
+ * Union type of all block types.
+ */
+export type Block = TextBlock | ImageBlock | TableBlock | ChartBlock | CommentBlock | InsertionBlock | DeletionBlock | HeaderBlock | FooterBlock;
 
 /**
  * Represents an attachment extracted from the document (image, chart, etc.).
@@ -613,6 +794,8 @@ export interface OfficeMetadata {
     styleMap?: Record<string, Partial<TextFormatting>>;
 }
 
+export type DocImage = { buffer: Buffer; mimeType: string; filename?: string }
+
 /**
  * The Abstract Syntax Tree (AST) returned by the parser.
  * This is the root data structure representing the entire parsed document.
@@ -672,6 +855,30 @@ export interface OfficeParserAST {
      * @example [{ type: 'image', mimeType: 'image/png', data: 'base64...', name: 'image1.png' }]
      */
     attachments: OfficeAttachment[];
+
+    /**
+     * Full text content of the document.
+     * Equivalent to calling `toText()`.
+     * Currently only populated by OpenOfficeParser.
+     * @example "Hello world\nChapter 1\n..."
+     */
+    fullText?: string;
+
+    /**
+     * Flat array of content blocks in document order.
+     * Blocks represent the document structure as a sequence of text, images, tables, and charts.
+     * Currently only populated by OpenOfficeParser.
+     * @example [{ type: 'text', content: 'Hello' }, { type: 'table', rows: [...] }]
+     */
+    blocks?: Block[];
+
+    /**
+     * List of image attachments extracted from the document.
+     * Only populated when `config.extractAttachments` is true.
+     * Currently only populated by OpenOfficeParser.
+     * @example [{ buffer: Buffer, mimeType: 'image/png', filename: 'image1.png' }]
+     */
+    images?: Array<{ buffer: Buffer; mimeType: string; filename?: string }>;
 
     /**
      * Converts the entire AST to plain text.

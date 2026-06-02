@@ -63,7 +63,27 @@ import {
     CellMetadata,
     ImageMetadata,
     PageMetadata,
-    ContentMetadata
+    ContentMetadata,
+    DocImage,
+    Block,
+    TextBlock,
+    ImageBlock,
+    TableBlock,
+    ChartBlock,
+    ChartData,
+    ChartMetadata,
+    CoordinateData,
+    ParagraphMetadata,
+    TextMetadata,
+    NoteMetadata,
+    CommentBlock,
+    InsertionBlock,
+    DeletionBlock,
+    HeaderBlock,
+    FooterBlock,
+    CommentMetadata,
+    TrackedChangeMetadata,
+    CommentReply
 } from './types';
 
 const parseOffice = OfficeParser.parseOffice;
@@ -87,7 +107,27 @@ export {
     CellMetadata,
     ImageMetadata,
     PageMetadata,
-    ContentMetadata
+    ContentMetadata,
+    DocImage,
+    Block,
+    TextBlock,
+    ImageBlock,
+    TableBlock,
+    ChartBlock,
+    ChartData,
+    ChartMetadata,
+    CoordinateData,
+    ParagraphMetadata,
+    TextMetadata,
+    NoteMetadata,
+    CommentBlock,
+    InsertionBlock,
+    DeletionBlock,
+    HeaderBlock,
+    FooterBlock,
+    CommentMetadata,
+    TrackedChangeMetadata,
+    CommentReply
 };
 
 
